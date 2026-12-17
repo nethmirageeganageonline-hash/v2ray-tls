@@ -1,105 +1,159 @@
-name: Test working V2Ray WS TLS
+name: Test working V2Ray TLS (sing-box)
 on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+
 permissions:
   contents: write
+
 concurrency:
   group: test-v2ray-working
-  cancel-in-progress: true
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch all sources and rename
+
+      - name: Download sing-box
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -u - <<'PY'
-          import base64, bisect, csv, io, ipaddress, json, random, re, socket, urllib.request, urllib.parse
+          set -e
+          URL=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '[.assets[].browser_download_url | select(test("linux-amd64\\.tar\\.gz$"))][0]')
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o sb.tar.gz
+          mkdir sb
+          tar -xzf sb.tar.gz -C sb --strip-components=1
+          chmod +x sb/sing-box
+          ./sb/sing-box version
+
+      - name: Fetch, filter TLS, test with sing-box
+        run: |
+          python3 - <<'PY'
+          import base64, bisect, csv, io, ipaddress, json, os, random, re, socket, subprocess, time, urllib.parse, urllib.request
           from concurrent.futures import ThreadPoolExecutor
-          socket.setdefaulttimeout(3)
-          MAX_PER_SOURCE = 1500
-          MAX_TOTAL = 8000
-          ALLOWED_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
+
+          ONLY_443 = False
+          MAX_TEST = 2500
+          TEST_URL = "https://www.youtube.com/generate_204"
+          SB = os.path.abspath("sb/sing-box")
+          FPS = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}
+
           BASE = "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/by-country"
           SOURCES = [(f"{BASE}/v2ray-base64-{cc}.txt", cc) for cc in ["US", "SG", "HK", "IN", "GB", "NL"]]
           EXTRA = [
-              "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
-              "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vmess.txt",
-              "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vless.txt",
-              "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vmess.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/vless.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/vmess.txt",
-              "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
-              "https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/master/V2Ray-Config-By-EbraSha.txt",
               "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/v2ray-base64.txt",
           ]
           for u in EXTRA:
               SOURCES.append((u, None))
+
           DB_URLS = [
               "https://github.com/sapics/ip-location-db/releases/download/latest/user-country-ipv4.csv",
               "https://cdn.jsdelivr.net/npm/@ip-location-db/geolite2-country/geolite2-country-ipv4.csv",
           ]
-          def fetch(url, timeout=25):
+
+          def fetch(url, timeout=30):
               req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=timeout) as r:
                   return r.read().decode("utf-8", "ignore")
-          def decode_b64(s):
-              s = "".join(s.strip().split()).replace("-", "+").replace("_", "/")
+
+          def b64d(s):
+              s = "".join(s.split())
               s += "=" * (-len(s) % 4)
-              return base64.b64decode(s).decode("utf-8", "ignore")
+              if "-" in s or "_" in s:
+                  return base64.urlsafe_b64decode(s)
+              return base64.b64decode(s)
+
           def decode(text):
               t = text.strip()
               if "://" in t:
                   return t
               try:
-                  return decode_b64(t)
+                  return b64d(t).decode("utf-8", "ignore")
               except Exception:
                   return t
-          def parse_endpoint(line):
-              m = re.match(r"(?i)^(vless|vmess)://", line)
-              if not m:
-                  return None
-              proto = m.group(1).lower()
-              base = line.split("#", 1)[0].strip()
-              if proto == "vmess":
-                  try:
-                      d = json.loads(decode_b64(base[8:]))
-                      if not isinstance(d, dict):
-                          return None
-                      if str(d.get("tls") or "").strip().lower() != "tls":
-                          return None
-                      if str(d.get("net") or "").strip().lower() not in ("ws", "websocket"):
-                          return None
-                      host = str(d.get("add") or "").strip()
-                      port = int(str(d.get("port") or 443).strip())
-                      if not host or port not in ALLOWED_PORTS or not str(d.get("id") or "").strip():
-                          return None
-                      key_d = {k: str(v) for k, v in d.items() if k != "ps"}
-                      key = "vmess:" + json.dumps(key_d, sort_keys=True)
-                      return proto, key, base, host, port, d
-                  except Exception:
-                      return None
+
+          def parse(line):
               try:
-                  u = urllib.parse.urlsplit(base)
-                  q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
-                  if q.get("security", "").strip().lower() != "tls":
+                  if line.startswith("vmess://"):
+                      j = json.loads(b64d(line[8:]).decode("utf-8", "ignore"))
+                      return {
+                          "proto": "vmess", "server": str(j.get("add", "")).strip(), "port": int(j.get("port")),
+                          "id": str(j.get("id", "")), "tls": j.get("tls", "") == "tls",
+                          "net": j.get("net", "tcp") or "tcp", "host": j.get("host", "") or "",
+                          "path": j.get("path", "") or "", "sni": j.get("sni", "") or "",
+                          "alpn": j.get("alpn", "") or "", "fp": j.get("fp", "") or "",
+                          "insecure": False, "service": j.get("path", "") or "", "flow": "",
+                          "htype": j.get("type", "none") or "none", "cipher": j.get("scy") or "auto",
+                          "aid": int(j.get("aid") or 0), "raw": j,
+                      }
+                  u = urllib.parse.urlsplit(line)
+                  if u.scheme not in ("vless", "trojan") or not u.hostname or not u.port:
                       return None
-                  if q.get("type", "").strip().lower() not in ("ws", "websocket"):
-                      return None
-                  if q.get("flow"):
-                      return None
-                  host = u.hostname
-                  port = u.port or 443
-                  if not host or port not in ALLOWED_PORTS:
-                      return None
-                  if not urllib.parse.unquote(u.netloc.rpartition("@")[0]):
-                      return None
-                  return proto, base, base, host, port, None
+                  q = dict(urllib.parse.parse_qsl(u.query))
+                  sec = q.get("security", "tls" if u.scheme == "trojan" else "none")
+                  return {
+                      "proto": u.scheme, "server": u.hostname, "port": u.port,
+                      "id": urllib.parse.unquote(u.username or ""), "tls": sec == "tls",
+                      "net": q.get("type", "tcp"), "host": q.get("host", ""), "path": q.get("path", ""),
+                      "sni": q.get("sni") or q.get("peer") or "", "alpn": q.get("alpn", ""),
+                      "fp": q.get("fp", ""),
+                      "insecure": q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"),
+                      "service": q.get("serviceName", ""), "flow": q.get("flow", ""),
+                      "htype": q.get("headerType", "none"), "cipher": "", "aid": 0, "raw": None,
+                  }
               except Exception:
                   return None
+
+          def outbound(d):
+              t = {"enabled": True, "server_name": d["sni"] or d["host"] or d["server"]}
+              if d["insecure"]:
+                  t["insecure"] = True
+              if d["alpn"]:
+                  t["alpn"] = [a for a in d["alpn"].split(",") if a]
+              if d["fp"] in FPS:
+                  t["utls"] = {"enabled": True, "fingerprint": d["fp"]}
+              ob = {"type": d["proto"], "tag": "proxy", "server": d["server"],
+                    "server_port": d["port"], "tls": t}
+              if d["proto"] == "vless":
+                  ob["uuid"] = d["id"]
+                  if d["flow"]:
+                      ob["flow"] = d["flow"]
+              elif d["proto"] == "vmess":
+                  ob["uuid"] = d["id"]
+                  ob["security"] = d["cipher"]
+                  ob["alter_id"] = d["aid"]
+              elif d["proto"] == "trojan":
+                  ob["password"] = d["id"]
+              net = d["net"]
+              if net in ("tcp", ""):
+                  if d["htype"] not in ("none", ""):
+                      return None
+              elif net == "ws":
+                  tr = {"type": "ws", "path": d["path"] or "/"}
+                  if d["host"]:
+                      tr["headers"] = {"Host": d["host"]}
+                  ob["transport"] = tr
+              elif net == "grpc":
+                  ob["transport"] = {"type": "grpc", "service_name": d["service"]}
+              elif net == "httpupgrade":
+                  tr = {"type": "httpupgrade", "path": d["path"] or "/"}
+                  if d["host"]:
+                      tr["host"] = d["host"]
+                  ob["transport"] = tr
+              elif net in ("h2", "http"):
+                  tr = {"type": "http", "path": d["path"] or "/"}
+                  if d["host"]:
+                      tr["host"] = [d["host"]]
+                  ob["transport"] = tr
+              else:
+                  return None
+              return ob
+
           def load_db():
               for url in DB_URLS:
                   try:
@@ -116,12 +170,15 @@ jobs:
                           rows.append((s, e, row[2].strip()))
                       if rows:
                           rows.sort()
-                          print(f"Loaded {len(rows)} ranges", flush=True)
+                          print(f"Loaded {len(rows)} ranges from {url}")
                           return rows, [r[0] for r in rows]
                   except Exception as ex:
-                      print("Country database failed:", url, ex, flush=True)
+                      print("Country database failed:", url, ex)
+              print("WARNING: no country database loaded, unknown countries will be XX")
               return [], []
+
           ROWS, STARTS = load_db()
+
           def country_of_host(host):
               try:
                   ip = socket.gethostbyname(host)
@@ -132,380 +189,139 @@ jobs:
               if i >= 0 and n <= ROWS[i][1]:
                   return host, ROWS[i][2]
               return host, None
-          configs = {}
+
+          def final_link(d, line, cc):
+              if d["proto"] == "vmess":
+                  j = dict(d["raw"])
+                  j["ps"] = cc
+                  return "vmess://" + base64.b64encode(json.dumps(j, separators=(",", ":")).encode()).decode()
+              return line.split("#")[0] + "#" + cc
+
+          items = {}
+          total = non_tls = unsupported = 0
           for url, cc in SOURCES:
               try:
                   text = decode(fetch(url))
               except Exception as e:
-                  print("Failed to fetch", url, e, flush=True)
+                  print("Failed to fetch", url, e)
                   continue
-              found, seen = [], set()
+              count = 0
               for line in text.replace("\r", "").split("\n"):
-                  parsed = parse_endpoint(line.strip())
-                  if not parsed:
+                  line = line.strip()
+                  if not re.match(r"(?i)^(vless|vmess|trojan)://", line):
                       continue
-                  proto, key, base, host, port, vdict = parsed
-                  if key in seen or key in configs:
+                  total += 1
+                  d = parse(line)
+                  if not d or not d["server"]:
+                      unsupported += 1
                       continue
-                  seen.add(key)
-                  found.append((key, proto, base, host, port, vdict, cc))
-              total_found = len(found)
-              if len(found) > MAX_PER_SOURCE:
-                  random.Random(url).shuffle(found)
-                  found = found[:MAX_PER_SOURCE]
-              for item in found:
-                  configs[item[0]] = item[1:]
-              print(f"{len(found)} (of {total_found} WS-TLS) new from {url}", flush=True)
-          if len(configs) > MAX_TOTAL:
-              items = list(configs.items())
-              random.Random("ws-tls-cap").shuffle(items)
-              configs = dict(items[:MAX_TOTAL])
-          print("Total before geo:", len(configs), flush=True)
-          hosts = sorted({v[2] for v in configs.values() if v[5] is None})
+                  if not d["tls"]:
+                      non_tls += 1
+                      continue
+                  if ONLY_443 and d["port"] != 443:
+                      continue
+                  if outbound(d) is None:
+                      unsupported += 1
+                      continue
+                  if d["proto"] == "vmess":
+                      raw = {k: v for k, v in d["raw"].items() if k != "ps"}
+                      key = "vmess:" + json.dumps(raw, sort_keys=True)
+                  else:
+                      key = line.split("#")[0]
+                  if key not in items:
+                      items[key] = {"d": d, "line": line, "cc": cc}
+                      count += 1
+              print(f"{count} new from {url}")
+          print(f"Seen {total} configs, dropped {non_tls} without TLS and {unsupported} unsupported")
+
+          hosts = sorted({v["d"]["server"] for v in items.values() if v["cc"] is None})
           geo = {}
           if ROWS:
-              with ThreadPoolExecutor(max_workers=100) as ex:
+              with ThreadPoolExecutor(max_workers=20) as ex:
                   for host, code in ex.map(country_of_host, hosts):
                       if code:
                           geo[host] = code
-          print(f"Country found for {len(geo)} / {len(hosts)} hosts", flush=True)
-          out = []
-          for proto, base, host, port, vdict, cc in configs.values():
-              if cc is None:
-                  cc = geo.get(host, "XX")
-              if proto == "vmess":
-                  vdict = dict(vdict)
-                  vdict["ps"] = cc
-                  uri = "vmess://" + base64.b64encode(json.dumps(vdict, separators=(",", ":")).encode()).decode()
-              else:
-                  uri = f"{base}#{cc}"
-              out.append((cc, uri))
-          out.sort(key=lambda x: (x[0], x[1]))
-          with open("all.txt", "w") as f:
-              for cc, uri in out:
-                  f.write(f"{cc}\t{uri}\n")
-          print("Total before testing:", len(out), flush=True)
-          PY
-      - name: Test configs (Xray + sing-box) and keep working ones
-        run: |
-          curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -qo xray.zip -d xray_bin
-          chmod +x xray_bin/xray
-          SBVER=$(curl -Ls -o /dev/null -w "%{url_effective}" https://github.com/SagerNet/sing-box/releases/latest | sed 's#.*/tag/v##')
-          echo "sing-box version: $SBVER"
-          curl -fsSL -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${SBVER}/sing-box-${SBVER}-linux-amd64.tar.gz"
-          tar -xzf sing-box.tar.gz
-          mv "sing-box-${SBVER}-linux-amd64/sing-box" ./sing-box
-          chmod +x ./sing-box
-          ./xray_bin/xray version
-          ./sing-box version
-          python3 -u - <<'PY'
-          import base64, json, os, queue, random, socket, subprocess, time, urllib.parse
-          from concurrent.futures import ThreadPoolExecutor
-          XRAY = os.path.abspath("./xray_bin/xray")
-          SINGBOX = os.path.abspath("./sing-box")
-          YOUTUBE_SNI = "www.youtube.com"
-          YOUTUBE_URL = "https://www.youtube.com/generate_204"
-          GSTATIC_URL = "https://www.gstatic.com/generate_204"
-          ALLOWED_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
-          MAX_PREFILTER = 6000
-          MAX_FULL_TEST = 3500
-          BATCH_SIZE = 100
-          PARALLEL_BATCHES = 5
-          TCP_TIMEOUT = 1.0
-          CURL_TIMEOUT = 6
+          print(f"Country found for {len(geo)} / {len(hosts)} hosts")
+
+          todo = list(items.values())
+          if len(todo) > MAX_TEST:
+              todo = random.sample(todo, MAX_TEST)
+          print("Configs to test:", len(todo))
+
           os.makedirs("cfg", exist_ok=True)
-          def decode_b64(s):
-              s = "".join(s.strip().split()).replace("-", "+").replace("_", "/")
-              s += "=" * (-len(s) % 4)
-              return base64.b64decode(s).decode("utf-8", "ignore")
-          def is_true(v):
-              return str(v).strip().lower() in ("1", "true", "yes")
-          # ---------- parse URI -> neutral spec ----------
-          def build_spec(uri):
-              base = uri.split("#", 1)[0].strip()
-              low = base.lower()
+
+          def test(arg):
+              idx, v = arg
+              d = v["d"]
+              ob = outbound(d)
               try:
-                  if low.startswith("vless://"):
-                      u = urllib.parse.urlsplit(base)
-                      q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
-                      if q.get("security", "").lower() != "tls":
-                          return None
-                      if q.get("type", "").lower() not in ("ws", "websocket"):
-                          return None
-                      if q.get("flow"):
-                          return None
-                      uuid = urllib.parse.unquote(u.netloc.rpartition("@")[0])
-                      addr, port = u.hostname, (u.port or 443)
-                      if not addr or not uuid or port not in ALLOWED_PORTS:
-                          return None
-                      return {"proto": "vless", "addr": addr, "port": port, "uuid": uuid,
-                              "host": q.get("host", ""), "sni": q.get("sni") or q.get("peer", ""),
-                              "path": q.get("path", ""), "alpn": q.get("alpn", ""), "fp": q.get("fp", ""),
-                              "insecure": is_true(q.get("allowInsecure", q.get("insecure", "0"))),
-                              "aid": 0, "scy": "auto"}
-                  if low.startswith("vmess://"):
-                      d = json.loads(decode_b64(base[8:]))
-                      if not isinstance(d, dict):
-                          return None
-                      if str(d.get("tls") or "").lower() != "tls":
-                          return None
-                      if str(d.get("net") or "").lower() not in ("ws", "websocket"):
-                          return None
-                      addr = str(d.get("add") or "").strip()
-                      port = int(str(d.get("port") or 443).strip())
-                      uuid = str(d.get("id") or "").strip()
-                      if not addr or not uuid or port not in ALLOWED_PORTS:
-                          return None
-                      host = str(d.get("host") or "")
-                      try:
-                          aid = int(str(d.get("aid") or 0))
-                      except Exception:
-                          aid = 0
-                      return {"proto": "vmess", "addr": addr, "port": port, "uuid": uuid,
-                              "host": host, "sni": str(d.get("sni") or host),
-                              "path": str(d.get("path") or ""), "alpn": str(d.get("alpn") or ""),
-                              "fp": str(d.get("fp") or ""),
-                              "insecure": is_true(d.get("allowInsecure", d.get("skip-cert-verify", "0"))),
-                              "aid": aid, "scy": str(d.get("scy") or "auto")}
-              except Exception:
-                  return None
-              return None
-          # ---------- outbound builders (force=True swaps TLS SNI to YouTube) ----------
-          def xray_outbound(s, force):
-              ws_host = s["host"] or s["sni"] or s["addr"]
-              tls = {"allowInsecure": True if force else s["insecure"],
-                     "serverName": YOUTUBE_SNI if force else (s["sni"] or ws_host)}
-              if s["alpn"]:
-                  tls["alpn"] = [a.strip() for a in s["alpn"].split(",") if a.strip()]
-              if s["fp"]:
-                  tls["fingerprint"] = s["fp"]
-              stream = {"network": "ws", "security": "tls", "tlsSettings": tls,
-                        "wsSettings": {"path": s["path"] or "/", "headers": {"Host": ws_host}}}
-              if s["proto"] == "vless":
-                  return {"protocol": "vless",
-                          "settings": {"vnext": [{"address": s["addr"], "port": s["port"],
-                                       "users": [{"id": s["uuid"], "encryption": "none"}]}]},
-                          "streamSettings": stream}
-              scy = s["scy"] if s["scy"] in ("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero") else "auto"
-              return {"protocol": "vmess",
-                      "settings": {"vnext": [{"address": s["addr"], "port": s["port"],
-                                   "users": [{"id": s["uuid"], "alterId": s["aid"], "security": scy}]}]},
-                      "streamSettings": stream}
-          def singbox_outbound(s, force):
-              ws_host = s["host"] or s["sni"] or s["addr"]
-              fp = (s["fp"] or "chrome").lower()
-              if fp not in ("chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"):
-                  fp = "chrome"
-              tls = {"enabled": True,
-                     "server_name": YOUTUBE_SNI if force else (s["sni"] or ws_host),
-                     "insecure": True if force else s["insecure"],
-                     "utls": {"enabled": True, "fingerprint": fp}}
-              if s["alpn"]:
-                  tls["alpn"] = [a.strip() for a in s["alpn"].split(",") if a.strip()]
-              transport = {"type": "ws", "path": s["path"] or "/", "headers": {"Host": ws_host}}
-              if s["proto"] == "vless":
-                  return {"type": "vless", "server": s["addr"], "server_port": s["port"],
-                          "uuid": s["uuid"], "tls": tls, "transport": transport}
-              scy = s["scy"] if s["scy"] in ("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero") else "auto"
-              return {"type": "vmess", "server": s["addr"], "server_port": s["port"],
-                      "uuid": s["uuid"], "security": scy, "alter_id": s["aid"],
-                      "tls": tls, "transport": transport}
-          def make_config(items, base_port, core, force):
-              inbounds, outbounds, rules = [], [], []
-              for i, (_, _, s) in enumerate(items):
-                  itag, otag = f"in-{i}", f"out-{i}"
-                  if core == "xray":
-                      inbounds.append({"tag": itag, "listen": "127.0.0.1", "port": base_port + i,
-                                       "protocol": "socks", "settings": {"udp": False}})
-                      ob = xray_outbound(s, force)
-                  else:
-                      inbounds.append({"type": "socks", "tag": itag, "listen": "127.0.0.1",
-                                       "listen_port": base_port + i})
-                      ob = singbox_outbound(s, force)
-                  ob["tag"] = otag
-                  outbounds.append(ob)
-                  rules.append((itag, otag))
-              if core == "xray":
-                  return {"log": {"loglevel": "none"}, "inbounds": inbounds, "outbounds": outbounds,
-                          "routing": {"domainStrategy": "AsIs",
-                                      "rules": [{"type": "field", "inboundTag": [a], "outboundTag": b} for a, b in rules]}}
-              return {"log": {"disabled": True, "level": "error"}, "inbounds": inbounds, "outbounds": outbounds,
-                      "route": {"rules": [{"inbound": [a], "outbound": b} for a, b in rules]}}
-          def output_uri(uri, cc, force):
-              base = uri.split("#", 1)[0].strip()
-              low = base.lower()
-              try:
-                  if low.startswith("vless://"):
-                      if not force:
-                          return f"{base}#{cc}"
-                      u = urllib.parse.urlsplit(base)
-                      q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
-                      q["sni"] = YOUTUBE_SNI
-                      q["security"] = "tls"
-                      q["type"] = "ws"
-                      q["allowInsecure"] = "1"
-                      return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), cc))
-                  if low.startswith("vmess://"):
-                      d = json.loads(decode_b64(base[8:]))
-                      d["ps"] = cc
-                      if force:
-                          d["sni"] = YOUTUBE_SNI
-                      return "vmess://" + base64.b64encode(json.dumps(d, separators=(",", ":")).encode()).decode()
-              except Exception:
-                  pass
-              return uri
-          # ---------- load + TCP prefilter ----------
-          entries = []
-          with open("all.txt") as f:
-              for line in f:
-                  line = line.rstrip("\n")
-                  if "\t" not in line:
-                      continue
-                  cc, uri = line.split("\t", 1)
-                  spec = build_spec(uri)
-                  if spec:
-                      entries.append((cc, uri, spec))
-          print("Parsed valid WS-TLS configs:", len(entries), flush=True)
-          if len(entries) > MAX_PREFILTER:
-              random.Random("prefilter").shuffle(entries)
-              entries = entries[:MAX_PREFILTER]
-          unique_eps = list({(e[2]["addr"], e[2]["port"]) for e in entries})
-          def tcp_ok(ep):
-              try:
-                  with socket.create_connection(ep, timeout=TCP_TIMEOUT):
-                      return ep
-              except OSError:
-                  return None
-          alive_eps = set()
-          with ThreadPoolExecutor(max_workers=250) as ex:
-              for res in ex.map(tcp_ok, unique_eps):
-                  if res is not None:
-                      alive_eps.add(res)
-          candidates = [e for e in entries if (e[2]["addr"], e[2]["port"]) in alive_eps]
-          print(f"TCP alive: {len(candidates)} / {len(entries)}", flush=True)
-          if len(candidates) > MAX_FULL_TEST:
-              random.Random("full-test").shuffle(candidates)
-              candidates = candidates[:MAX_FULL_TEST]
-          print("Full test candidates:", len(candidates), flush=True)
-          # ---------- generic batch tester ----------
-          def curl_check(args):
-              port, url = args
-              try:
-                  r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", str(CURL_TIMEOUT),
-                                      "-w", "%{http_code}", "--socks5-hostname", f"127.0.0.1:{port}", url],
-                                     capture_output=True, text=True, timeout=CURL_TIMEOUT + 3)
-                  return r.stdout.strip() == "204"
-              except Exception:
-                  return False
-          def run_batch(items, slot, core, urls, force):
-              if not items:
-                  return []
-              base_port = 21000 + slot * 150
-              cfg_path = f"cfg/batch-{core}-{slot}.json"
-              with open(cfg_path, "w") as f:
-                  json.dump(make_config(items, base_port, core, force), f)
-              vcmd = [XRAY, "run", "-test", "-c", cfg_path] if core == "xray" else [SINGBOX, "check", "-c", cfg_path]
-              try:
-                  rc = subprocess.run(vcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode
-              except Exception:
-                  rc = 1
-              if rc != 0:
-                  if len(items) == 1:
-                      return []
-                  mid = len(items) // 2
-                  return run_batch(items[:mid], slot, core, urls, force) + run_batch(items[mid:], slot, core, urls, force)
-              binary = XRAY if core == "xray" else SINGBOX
-              p = subprocess.Popen([binary, "run", "-c", cfg_path],
+                  ipaddress.ip_address(d["server"])
+              except ValueError:
+                  try:
+                      ob["server"] = socket.gethostbyname(d["server"])
+                  except Exception:
+                      return False
+              port = 21000 + idx
+              cfg = {
+                  "log": {"level": "error"},
+                  "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
+                  "outbounds": [ob],
+              }
+              path = f"cfg/{idx}.json"
+              with open(path, "w") as f:
+                  json.dump(cfg, f)
+              p = subprocess.Popen([SB, "run", "-c", path],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              passed = []
+              ok = False
               try:
-                  last_port = base_port + len(items) - 1
                   up = False
-                  deadline = time.time() + 6
+                  deadline = time.time() + 10
                   while time.time() < deadline:
                       if p.poll() is not None:
                           break
                       try:
-                          socket.create_connection(("127.0.0.1", last_port), 0.3).close()
+                          socket.create_connection(("127.0.0.1", port), 0.3).close()
                           up = True
                           break
                       except OSError:
-                          time.sleep(0.15)
+                          time.sleep(0.2)
                   if up:
-                      cur_items = list(items)
-                      cur_ports = [base_port + i for i in range(len(items))]
-                      for url in urls:  # each stage keeps only the previous stage's survivors
-                          if not cur_items:
-                              break
-                          with ThreadPoolExecutor(max_workers=len(cur_ports)) as ex:
-                              res = list(ex.map(curl_check, [(pt, url) for pt in cur_ports]))
-                          nxt = [(it, pt) for it, pt, ok in zip(cur_items, cur_ports, res) if ok]
-                          cur_items = [it for it, _ in nxt]
-                          cur_ports = [pt for _, pt in nxt]
-                      passed = cur_items
+                      r = subprocess.run(
+                          ["curl", "-s", "-o", "/dev/null", "-m", "10", "-w", "%{http_code}",
+                           "--socks5-hostname", f"127.0.0.1:{port}", TEST_URL],
+                          capture_output=True, text=True)
+                      ok = r.stdout.strip() == "204"
               finally:
                   p.kill()
-                  try:
-                      p.wait(timeout=3)
-                  except Exception:
-                      pass
-              return passed
-          def run_stage(items, core, urls, label, force):
-              if not items:
-                  print(f"[{label}] skipped (no input)", flush=True)
-                  return []
-              slots = queue.Queue()
-              for s in range(PARALLEL_BATCHES):
-                  slots.put(s)
-              def worker(batch):
-                  slot = slots.get()
-                  try:
-                      return run_batch(batch, slot, core, urls, force)
-                  finally:
-                      slots.put(slot)
-              batches = [items[i:i + BATCH_SIZE] for i in range(0, len(items), BATCH_SIZE)]
-              good = []
-              with ThreadPoolExecutor(max_workers=PARALLEL_BATCHES) as ex:
-                  for res in ex.map(worker, batches):
-                      good.extend(res)
-                      print(f"[{label}] {len(good)} passed so far", flush=True)
-              print(f"[{label}] DONE: {len(good)} / {len(items)} passed", flush=True)
-              return good
-          def dedup_sort(items):
-              by_uri = {}
-              for cc, uri, _ in items:
-                  by_uri[uri] = cc
-              return sorted(((cc, uri) for uri, cc in by_uri.items()), key=lambda x: (x[0], x[1]))
-          def save(items, force, plain_name, b64_name):
-              if not items:
-                  print(f"No configs for {plain_name}, keeping previous file if any", flush=True)
-                  return
-              plain = "\n".join(output_uri(uri, cc, force) for cc, uri in dedup_sort(items)) + "\n"
-              open(plain_name, "w").write(plain)
-              open(b64_name, "w").write(base64.b64encode(plain.encode()).decode())
-          # ---------- Stage 1+2: main list (original SNI, must reach YouTube, both cores) ----------
-          s1 = run_stage(candidates, "xray", [GSTATIC_URL, YOUTUBE_URL], "xray", False)
-          s2 = run_stage(s1, "singbox", [YOUTUBE_URL], "sing-box", False)
-          print(f"FINAL MAIN (WS+TLS, YouTube reachable, Xray+sing-box): {len(dedup_sort(s2))}", flush=True)
-          save(s2, False, "v2ray-working-plain.txt", "v2ray-working-base64.txt")
-          # ---------- Stage 3+4: bonus list (SNI forced to www.youtube.com) ----------
-          s3 = run_stage(s2, "xray", [YOUTUBE_URL], "xray-yt-sni", True)
-          s4 = run_stage(s3, "singbox", [YOUTUBE_URL], "sing-box-yt-sni", True)
-          print(f"FINAL YOUTUBE-SNI (SNI=www.youtube.com forced): {len(dedup_sort(s4))}", flush=True)
-          save(s4, True, "v2ray-youtube-sni-plain.txt", "v2ray-youtube-sni-base64.txt")
+                  p.wait()
+              return ok
+
+          with ThreadPoolExecutor(max_workers=40) as ex:
+              results = list(ex.map(test, enumerate(todo)))
+
+          good = []
+          for v, ok in zip(todo, results):
+              if ok:
+                  cc = v["cc"] or geo.get(v["d"]["server"], "XX")
+                  good.append((cc, final_link(v["d"], v["line"], cc)))
+          good.sort()
+          print(f"Working: {len(good)} / {len(todo)}")
+
+          if good:
+              plain = "\n".join(link for _, link in good) + "\n"
+              open("v2ray-working-plain.txt", "w").write(plain)
+              open("v2ray-working-base64.txt", "w").write(base64.b64encode(plain.encode()).decode())
+          else:
+              print("No working configs found, keeping the previous list")
           PY
+
       - name: Commit if changed
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          for f in v2ray-working-plain.txt v2ray-working-base64.txt v2ray-youtube-sni-plain.txt v2ray-youtube-sni-base64.txt; do
-            if [ -f "$f" ]; then git add "$f"; fi
-          done
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Working WS-TLS list $(date -u +%F-%H%M)"
+          git add v2ray-working-plain.txt v2ray-working-base64.txt || true
+          if ! git diff --cached --quiet; then
+            git commit -m "V2Ray working list $(date -u +%F-%H%M)"
             git pull --rebase -X theirs origin main || true
             git push
           fi
