@@ -11,7 +11,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Fetch all sources and rename
@@ -204,14 +204,16 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
           XRAY = os.path.abspath("./xray_bin/xray")
           SINGBOX = os.path.abspath("./sing-box")
-          YOUTUBE_SNI = "www.youtube.com"   # set to "" for normal original-SNI mode
+          YOUTUBE_SNI = "www.youtube.com"
+          YOUTUBE_URL = "https://www.youtube.com/generate_204"
+          GSTATIC_URL = "https://www.gstatic.com/generate_204"
           ALLOWED_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
           MAX_PREFILTER = 6000
-          MAX_FULL_TEST = 3000
-          BATCH_SIZE = 75
-          PARALLEL_BATCHES = 4
+          MAX_FULL_TEST = 3500
+          BATCH_SIZE = 100
+          PARALLEL_BATCHES = 5
           TCP_TIMEOUT = 1.0
-          CURL_TIMEOUT = 5
+          CURL_TIMEOUT = 6
           os.makedirs("cfg", exist_ok=True)
           def decode_b64(s):
               s = "".join(s.strip().split()).replace("-", "+").replace("_", "/")
@@ -269,11 +271,11 @@ jobs:
               except Exception:
                   return None
               return None
-          # ---------- Xray outbound ----------
-          def xray_outbound(s):
+          # ---------- outbound builders (force=True swaps TLS SNI to YouTube) ----------
+          def xray_outbound(s, force):
               ws_host = s["host"] or s["sni"] or s["addr"]
-              tls = {"allowInsecure": True if YOUTUBE_SNI else s["insecure"],
-                     "serverName": YOUTUBE_SNI if YOUTUBE_SNI else (s["sni"] or ws_host)}
+              tls = {"allowInsecure": True if force else s["insecure"],
+                     "serverName": YOUTUBE_SNI if force else (s["sni"] or ws_host)}
               if s["alpn"]:
                   tls["alpn"] = [a.strip() for a in s["alpn"].split(",") if a.strip()]
               if s["fp"]:
@@ -290,15 +292,14 @@ jobs:
                       "settings": {"vnext": [{"address": s["addr"], "port": s["port"],
                                    "users": [{"id": s["uuid"], "alterId": s["aid"], "security": scy}]}]},
                       "streamSettings": stream}
-          # ---------- sing-box outbound ----------
-          def singbox_outbound(s):
+          def singbox_outbound(s, force):
               ws_host = s["host"] or s["sni"] or s["addr"]
               fp = (s["fp"] or "chrome").lower()
               if fp not in ("chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"):
                   fp = "chrome"
               tls = {"enabled": True,
-                     "server_name": YOUTUBE_SNI if YOUTUBE_SNI else (s["sni"] or ws_host),
-                     "insecure": True if YOUTUBE_SNI else s["insecure"],
+                     "server_name": YOUTUBE_SNI if force else (s["sni"] or ws_host),
+                     "insecure": True if force else s["insecure"],
                      "utls": {"enabled": True, "fingerprint": fp}}
               if s["alpn"]:
                   tls["alpn"] = [a.strip() for a in s["alpn"].split(",") if a.strip()]
@@ -310,19 +311,18 @@ jobs:
               return {"type": "vmess", "server": s["addr"], "server_port": s["port"],
                       "uuid": s["uuid"], "security": scy, "alter_id": s["aid"],
                       "tls": tls, "transport": transport}
-          # ---------- config builders ----------
-          def make_config(items, base_port, core):
+          def make_config(items, base_port, core, force):
               inbounds, outbounds, rules = [], [], []
               for i, (_, _, s) in enumerate(items):
                   itag, otag = f"in-{i}", f"out-{i}"
                   if core == "xray":
                       inbounds.append({"tag": itag, "listen": "127.0.0.1", "port": base_port + i,
                                        "protocol": "socks", "settings": {"udp": False}})
-                      ob = xray_outbound(s)
+                      ob = xray_outbound(s, force)
                   else:
                       inbounds.append({"type": "socks", "tag": itag, "listen": "127.0.0.1",
                                        "listen_port": base_port + i})
-                      ob = singbox_outbound(s)
+                      ob = singbox_outbound(s, force)
                   ob["tag"] = otag
                   outbounds.append(ob)
                   rules.append((itag, otag))
@@ -332,13 +332,14 @@ jobs:
                                       "rules": [{"type": "field", "inboundTag": [a], "outboundTag": b} for a, b in rules]}}
               return {"log": {"disabled": True, "level": "error"}, "inbounds": inbounds, "outbounds": outbounds,
                       "route": {"rules": [{"inbound": [a], "outbound": b} for a, b in rules]}}
-          def rewrite_uri(uri, cc):
-              if not YOUTUBE_SNI:
-                  return uri
-              low = uri.lower()
+          def output_uri(uri, cc, force):
+              base = uri.split("#", 1)[0].strip()
+              low = base.lower()
               try:
                   if low.startswith("vless://"):
-                      u = urllib.parse.urlsplit(uri.split("#", 1)[0])
+                      if not force:
+                          return f"{base}#{cc}"
+                      u = urllib.parse.urlsplit(base)
                       q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
                       q["sni"] = YOUTUBE_SNI
                       q["security"] = "tls"
@@ -346,9 +347,10 @@ jobs:
                       q["allowInsecure"] = "1"
                       return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, urllib.parse.urlencode(q), cc))
                   if low.startswith("vmess://"):
-                      d = json.loads(decode_b64(uri.split("#", 1)[0][8:]))
-                      d["sni"] = YOUTUBE_SNI
+                      d = json.loads(decode_b64(base[8:]))
                       d["ps"] = cc
+                      if force:
+                          d["sni"] = YOUTUBE_SNI
                       return "vmess://" + base64.b64encode(json.dumps(d, separators=(",", ":")).encode()).decode()
               except Exception:
                   pass
@@ -386,7 +388,7 @@ jobs:
               random.Random("full-test").shuffle(candidates)
               candidates = candidates[:MAX_FULL_TEST]
           print("Full test candidates:", len(candidates), flush=True)
-          # ---------- generic batch tester (works for both cores) ----------
+          # ---------- generic batch tester ----------
           def curl_check(args):
               port, url = args
               try:
@@ -396,17 +398,14 @@ jobs:
                   return r.stdout.strip() == "204"
               except Exception:
                   return False
-          def run_batch(items, slot, core, urls):
+          def run_batch(items, slot, core, urls, force):
               if not items:
                   return []
-              base_port = 20000 + slot * 200
+              base_port = 21000 + slot * 150
               cfg_path = f"cfg/batch-{core}-{slot}.json"
               with open(cfg_path, "w") as f:
-                  json.dump(make_config(items, base_port, core), f)
-              if core == "xray":
-                  vcmd = [XRAY, "run", "-test", "-c", cfg_path]
-              else:
-                  vcmd = [SINGBOX, "check", "-c", cfg_path]
+                  json.dump(make_config(items, base_port, core, force), f)
+              vcmd = [XRAY, "run", "-test", "-c", cfg_path] if core == "xray" else [SINGBOX, "check", "-c", cfg_path]
               try:
                   rc = subprocess.run(vcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode
               except Exception:
@@ -415,7 +414,7 @@ jobs:
                   if len(items) == 1:
                       return []
                   mid = len(items) // 2
-                  return run_batch(items[:mid], slot, core, urls) + run_batch(items[mid:], slot, core, urls)
+                  return run_batch(items[:mid], slot, core, urls, force) + run_batch(items[mid:], slot, core, urls, force)
               binary = XRAY if core == "xray" else SINGBOX
               p = subprocess.Popen([binary, "run", "-c", cfg_path],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -436,7 +435,7 @@ jobs:
                   if up:
                       cur_items = list(items)
                       cur_ports = [base_port + i for i in range(len(items))]
-                      for url in urls:  # each stage filters the survivors of the previous one
+                      for url in urls:  # each stage keeps only the previous stage's survivors
                           if not cur_items:
                               break
                           with ThreadPoolExecutor(max_workers=len(cur_ports)) as ex:
@@ -452,14 +451,17 @@ jobs:
                   except Exception:
                       pass
               return passed
-          def run_stage(items, core, urls, label):
+          def run_stage(items, core, urls, label, force):
+              if not items:
+                  print(f"[{label}] skipped (no input)", flush=True)
+                  return []
               slots = queue.Queue()
               for s in range(PARALLEL_BATCHES):
                   slots.put(s)
               def worker(batch):
                   slot = slots.get()
                   try:
-                      return run_batch(batch, slot, core, urls)
+                      return run_batch(batch, slot, core, urls, force)
                   finally:
                       slots.put(slot)
               batches = [items[i:i + BATCH_SIZE] for i in range(0, len(items), BATCH_SIZE)]
@@ -470,30 +472,39 @@ jobs:
                       print(f"[{label}] {len(good)} passed so far", flush=True)
               print(f"[{label}] DONE: {len(good)} / {len(items)} passed", flush=True)
               return good
-          # ---------- Stage 1: Xray, Stage 2: sing-box re-test ----------
-          stage1 = run_stage(candidates, "xray",
-                             ["https://www.gstatic.com/generate_204",
-                              "https://www.youtube.com/generate_204"], "xray")
-          good = run_stage(stage1, "singbox",
-                           ["https://www.youtube.com/generate_204"], "sing-box") if stage1 else []
-          by_uri = {}
-          for cc, uri, _ in good:
-              by_uri[uri] = cc
-          final = sorted(((cc, uri) for uri, cc in by_uri.items()), key=lambda x: (x[0], x[1]))
-          print(f"FINAL working (WS+TLS, YouTube SNI, Xray+sing-box verified): {len(final)}", flush=True)
-          if final:
-              plain = "\n".join(rewrite_uri(uri, cc) for cc, uri in final) + "\n"
-              open("v2ray-working-plain.txt", "w").write(plain)
-              open("v2ray-working-base64.txt", "w").write(base64.b64encode(plain.encode()).decode())
-          else:
-              print("No working configs found, keeping the previous list", flush=True)
+          def dedup_sort(items):
+              by_uri = {}
+              for cc, uri, _ in items:
+                  by_uri[uri] = cc
+              return sorted(((cc, uri) for uri, cc in by_uri.items()), key=lambda x: (x[0], x[1]))
+          def save(items, force, plain_name, b64_name):
+              if not items:
+                  print(f"No configs for {plain_name}, keeping previous file if any", flush=True)
+                  return
+              plain = "\n".join(output_uri(uri, cc, force) for cc, uri in dedup_sort(items)) + "\n"
+              open(plain_name, "w").write(plain)
+              open(b64_name, "w").write(base64.b64encode(plain.encode()).decode())
+          # ---------- Stage 1+2: main list (original SNI, must reach YouTube, both cores) ----------
+          s1 = run_stage(candidates, "xray", [GSTATIC_URL, YOUTUBE_URL], "xray", False)
+          s2 = run_stage(s1, "singbox", [YOUTUBE_URL], "sing-box", False)
+          print(f"FINAL MAIN (WS+TLS, YouTube reachable, Xray+sing-box): {len(dedup_sort(s2))}", flush=True)
+          save(s2, False, "v2ray-working-plain.txt", "v2ray-working-base64.txt")
+          # ---------- Stage 3+4: bonus list (SNI forced to www.youtube.com) ----------
+          s3 = run_stage(s2, "xray", [YOUTUBE_URL], "xray-yt-sni", True)
+          s4 = run_stage(s3, "singbox", [YOUTUBE_URL], "sing-box-yt-sni", True)
+          print(f"FINAL YOUTUBE-SNI (SNI=www.youtube.com forced): {len(dedup_sort(s4))}", flush=True)
+          save(s4, True, "v2ray-youtube-sni-plain.txt", "v2ray-youtube-sni-base64.txt")
           PY
       - name: Commit if changed
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add v2ray-working-plain.txt v2ray-working-base64.txt || true
-          if ! git diff --cached --quiet; then
+          for f in v2ray-working-plain.txt v2ray-working-base64.txt v2ray-youtube-sni-plain.txt v2ray-youtube-sni-base64.txt; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
             git commit -m "Working WS-TLS list $(date -u +%F-%H%M)"
             git pull --rebase -X theirs origin main || true
             git push
