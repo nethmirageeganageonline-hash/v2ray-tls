@@ -1,488 +1,1198 @@
-name: Test working V2Ray
+name: Test working V2Ray TLS
+
 on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+
 permissions:
   contents: write
+
 concurrency:
-  group: test-v2ray-working
-  cancel-in-progress: false
+  group: test-v2ray-tls-working
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch all sources and rename
+
+      - name: Fetch VLESS and VMess TLS configs
         run: |
           python3 - <<'PY'
-          import base64, bisect, csv, io, ipaddress, json, re, socket, urllib.request, urllib.parse
+          import base64
+          import bisect
+          import csv
+          import io
+          import ipaddress
+          import json
+          import random
+          import socket
+          import urllib.parse
+          import urllib.request
           from concurrent.futures import ThreadPoolExecutor
 
-          socket.setdefaulttimeout(4)
+          # Performance limits
+          MAX_PER_SOURCE = 800
+          MAX_TOTAL = 3000
+          ONLY_PORT_443 = True
 
-          ONLY_443 = True  # Set to False to allow all ports
+          socket.setdefaulttimeout(3)
 
           BASE = "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/by-country"
-          SOURCES = [(f"{BASE}/v2ray-base64-{cc}.txt", cc) for cc in ["US", "SG", "HK", "IN", "GB", "NL"]]
-          EXTRA = [
-              "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
-              "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vmess.txt",
-              "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vless.txt",
-              "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/vmess.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/vless.txt",
-              "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/vmess.txt",
-              "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/v2ray-base64.txt",
+
+          SOURCES = [
+              (f"{BASE}/v2ray-base64-US.txt", "US"),
+              (f"{BASE}/v2ray-base64-SG.txt", "SG"),
+              (f"{BASE}/v2ray-base64-HK.txt", "HK"),
+              (f"{BASE}/v2ray-base64-IN.txt", "IN"),
+              (f"{BASE}/v2ray-base64-GB.txt", "GB"),
+              (f"{BASE}/v2ray-base64-NL.txt", "NL"),
+
+              (
+                  "https://raw.githubusercontent.com/MatinGhanbari/"
+                  "v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+                  None,
+              ),
+              (
+                  "https://raw.githubusercontent.com/MatinGhanbari/"
+                  "v2ray-configs/main/subscriptions/filtered/subs/vmess.txt",
+                  None,
+              ),
+              (
+                  "https://raw.githubusercontent.com/0xRadikal/"
+                  "Free-v2ray-Configs/main/protocols/vless.txt",
+                  None,
+              ),
+              (
+                  "https://raw.githubusercontent.com/0xRadikal/"
+                  "Free-v2ray-Configs/main/protocols/vmess.txt",
+                  None,
+              ),
+
+              # These sources are large, but MAX_PER_SOURCE limits them.
+              (
+                  "https://raw.githubusercontent.com/wiki/gfpcom/"
+                  "free-proxy-list/lists/vless.txt",
+                  None,
+              ),
+              (
+                  "https://raw.githubusercontent.com/wiki/gfpcom/"
+                  "free-proxy-list/lists/vmess.txt",
+                  None,
+              ),
+
+              (
+                  "https://github.com/Au1rxx/free-vpn-subscriptions/"
+                  "raw/main/output/v2ray-base64.txt",
+                  None,
+              ),
           ]
-          for u in EXTRA:
-              SOURCES.append((u, None))
 
           DB_URLS = [
-              "https://github.com/sapics/ip-location-db/releases/download/latest/user-country-ipv4.csv",
-              "https://cdn.jsdelivr.net/npm/@ip-location-db/geolite2-country/geolite2-country-ipv4.csv",
+              "https://github.com/sapics/ip-location-db/releases/"
+              "download/latest/user-country-ipv4.csv",
+              "https://cdn.jsdelivr.net/npm/@ip-location-db/"
+              "geolite2-country/geolite2-country-ipv4.csv",
           ]
 
           def fetch(url, timeout=30):
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-              with urllib.request.urlopen(req, timeout=timeout) as r:
-                  return r.read().decode("utf-8", "ignore")
+              request = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0"},
+              )
+              with urllib.request.urlopen(request, timeout=timeout) as response:
+                  return response.read().decode("utf-8", "ignore")
 
-          def decode_b64(s):
-              s = "".join(s.strip().split()).replace("-", "+").replace("_", "/")
-              s += "=" * (-len(s) % 4)
-              return base64.b64decode(s).decode("utf-8", "ignore")
+          def decode_base64(value):
+              value = "".join(value.strip().split())
+              value = value.replace("-", "+").replace("_", "/")
+              value += "=" * (-len(value) % 4)
+              return base64.b64decode(value).decode("utf-8", "ignore")
 
-          def decode(text):
-              t = text.strip()
-              if "://" in t:
-                  return t
+          def decode_subscription(text):
+              text = text.strip()
+
+              if "://" in text:
+                  return text
+
               try:
-                  return decode_b64(t)
+                  return decode_base64(text)
               except Exception:
-                  return t
+                  return text
 
-          def parse_endpoint(line):
-              """Return (proto, dedup_key, clean_base, host, port, vmess_dict) for VLESS/VMess + TLS."""
-              m = re.match(r"(?i)^(vless|vmess)://", line)
-              if not m:
+          def parse_config(line):
+              """
+              Returns:
+              (dedup_key, protocol, base_uri, host, port, vmess_data)
+
+              Only VLESS+TLS and VMess+TLS are accepted.
+              """
+              line = line.strip()
+
+              if not line:
                   return None
-              proto = m.group(1).lower()
-              base = line.split("#", 1)[0].strip()
 
-              if proto == "vmess":
+              lower = line.lower()
+
+              # VLESS
+              if lower.startswith("vless://"):
                   try:
-                      d = json.loads(decode_b64(base[8:]))
-                      if not isinstance(d, dict):
+                      base = line.split("#", 1)[0].strip()
+                      parsed = urllib.parse.urlsplit(base)
+
+                      query = dict(
+                          urllib.parse.parse_qsl(
+                              parsed.query,
+                              keep_blank_values=True,
+                          )
+                      )
+
+                      if query.get("security", "").lower() != "tls":
                           return None
-                      if str(d.get("tls") or "").strip().lower() != "tls":
+
+                      host = parsed.hostname
+                      port = parsed.port or 443
+                      uuid = urllib.parse.unquote(
+                          parsed.netloc.rpartition("@")[0]
+                      )
+
+                      if not host or not uuid:
                           return None
-                      host = str(d.get("add") or "").strip()
-                      port = int(str(d.get("port") or 443).strip())
-                      if not host or not (1 <= port <= 65535):
+
+                      if not 1 <= port <= 65535:
                           return None
-                      key_d = {k: str(v) for k, v in d.items() if k != "ps"}
-                      key = "vmess:" + json.dumps(key_d, sort_keys=True)
-                      return proto, key, base, host, port, d
+
+                      if ONLY_PORT_443 and port != 443:
+                          return None
+
+                      return (
+                          "vless:" + base,
+                          "vless",
+                          base,
+                          host,
+                          port,
+                          None,
+                      )
                   except Exception:
                       return None
 
-              # vless
-              try:
-                  u = urllib.parse.urlsplit(base)
-                  q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
-                  if q.get("security", "").strip().lower() != "tls":
-                      return None
-                  host = u.hostname
-                  port = u.port or 443
-                  if not host or not (1 <= port <= 65535):
-                      return None
-                  return proto, base, base, host, port, None
-              except Exception:
-                  return None
+              # VMess
+              if lower.startswith("vmess://"):
+                  try:
+                      base = line.split("#", 1)[0].strip()
+                      data = json.loads(decode_base64(base[8:]))
 
-          def load_db():
+                      if not isinstance(data, dict):
+                          return None
+
+                      if str(data.get("tls") or "").lower() != "tls":
+                          return None
+
+                      host = str(data.get("add") or "").strip()
+                      port = int(str(data.get("port") or "443").strip())
+                      uuid = str(data.get("id") or "").strip()
+
+                      if not host or not uuid:
+                          return None
+
+                      if not 1 <= port <= 65535:
+                          return None
+
+                      if ONLY_PORT_443 and port != 443:
+                          return None
+
+                      # Ignore the existing name when deduplicating.
+                      key_data = {
+                          key: value
+                          for key, value in data.items()
+                          if key != "ps"
+                      }
+
+                      dedup_key = "vmess:" + json.dumps(
+                          key_data,
+                          sort_keys=True,
+                          separators=(",", ":"),
+                      )
+
+                      return (
+                          dedup_key,
+                          "vmess",
+                          base,
+                          host,
+                          port,
+                          data,
+                      )
+                  except Exception:
+                      return None
+
+              return None
+
+          # Fetch and limit sources.
+          configs = {}
+
+          for url, country in SOURCES:
+              try:
+                  content = decode_subscription(fetch(url))
+              except Exception as error:
+                  print(f"Failed to fetch {url}: {error}")
+                  continue
+
+              source_items = []
+              source_seen = set()
+
+              for line in content.replace("\r", "").split("\n"):
+                  parsed = parse_config(line)
+
+                  if not parsed:
+                      continue
+
+                  key, protocol, base, host, port, vmess_data = parsed
+
+                  if key in source_seen or key in configs:
+                      continue
+
+                  source_seen.add(key)
+
+                  source_items.append(
+                      (
+                          key,
+                          protocol,
+                          base,
+                          host,
+                          port,
+                          vmess_data,
+                          country,
+                      )
+                  )
+
+              original_count = len(source_items)
+
+              # Use deterministic sampling.
+              if len(source_items) > MAX_PER_SOURCE:
+                  rng = random.Random(url)
+                  rng.shuffle(source_items)
+                  source_items = source_items[:MAX_PER_SOURCE]
+
+              for item in source_items:
+                  key = item[0]
+                  configs[key] = item[1:]
+
+              print(
+                  f"Added {len(source_items)} / {original_count} "
+                  f"valid configs from {url}"
+              )
+
+          print("Collected before global cap:", len(configs))
+
+          # Critical performance optimization:
+          # limit the list before DNS and country lookup.
+          if len(configs) > MAX_TOTAL:
+              items = list(configs.items())
+              rng = random.Random("v2ray-tls-global-sample")
+              rng.shuffle(items)
+              configs = dict(items[:MAX_TOTAL])
+
+          print("Configs after global cap:", len(configs))
+
+          def load_country_database():
               for url in DB_URLS:
                   try:
                       text = fetch(url, timeout=90)
                       rows = []
+
                       for row in csv.reader(io.StringIO(text)):
                           if len(row) < 3:
                               continue
+
                           try:
-                              s = int(ipaddress.IPv4Address(row[0].strip()))
-                              e = int(ipaddress.IPv4Address(row[1].strip()))
+                              start = int(
+                                  ipaddress.IPv4Address(row[0].strip())
+                              )
+                              end = int(
+                                  ipaddress.IPv4Address(row[1].strip())
+                              )
                           except Exception:
                               continue
-                          rows.append((s, e, row[2].strip()))
+
+                          rows.append(
+                              (
+                                  start,
+                                  end,
+                                  row[2].strip().upper(),
+                              )
+                          )
+
                       if rows:
-                          rows.sort()
-                          print(f"Loaded {len(rows)} ranges from {url}")
-                          return rows, [r[0] for r in rows]
-                  except Exception as ex:
-                      print("Country database failed:", url, ex)
-              print("WARNING: no country database loaded, unknown countries will be XX")
+                          rows.sort(key=lambda item: item[0])
+
+                          print(
+                              f"Loaded {len(rows)} country ranges "
+                              f"from {url}"
+                          )
+
+                          return rows, [row[0] for row in rows]
+
+                  except Exception as error:
+                      print(
+                          f"Country database failed: {url}: {error}"
+                      )
+
+              print("No country database available")
               return [], []
 
-          ROWS, STARTS = load_db()
+          country_rows, country_starts = load_country_database()
 
-          def country_of_host(host):
+          def find_country(host):
               try:
                   ip = socket.gethostbyname(host)
-                  n = int(ipaddress.IPv4Address(ip))
+                  number = int(ipaddress.IPv4Address(ip))
               except Exception:
                   return host, None
-              i = bisect.bisect_right(STARTS, n) - 1
-              if i >= 0 and n <= ROWS[i][1]:
-                  return host, ROWS[i][2]
+
+              index = bisect.bisect_right(
+                  country_starts,
+                  number,
+              ) - 1
+
+              if (
+                  index >= 0
+                  and number <= country_rows[index][1]
+              ):
+                  return host, country_rows[index][2]
+
               return host, None
 
-          configs = {}  # dedup_key -> (proto, base, host, port, vmess_dict, cc)
-          for url, cc in SOURCES:
-              try:
-                  text = decode(fetch(url))
-              except Exception as e:
-                  print("Failed to fetch", url, e)
-                  continue
-              count = 0
-              for line in text.replace("\r", "").split("\n"):
-                  parsed = parse_endpoint(line.strip())
-                  if not parsed:
-                      continue
-                  proto, key, base, host, port, vdict = parsed
-                  if ONLY_443 and port != 443:
-                      continue
-                  if key not in configs:
-                      configs[key] = (proto, base, host, port, vdict, cc)
-                      count += 1
-              print(f"{count} new from {url}")
+          # Only geolocate configs that do not already have a country.
+          unknown_hosts = sorted(
+              {
+                  item[2]
+                  for item in configs.values()
+                  if item[5] is None
+              }
+          )
 
-          hosts = sorted({v[2] for v in configs.values() if v[5] is None})
-          geo = {}
-          if ROWS:
-              with ThreadPoolExecutor(max_workers=40) as ex:
-                  for host, code in ex.map(country_of_host, hosts):
-                      if code:
-                          geo[host] = code
-          print(f"Country found for {len(geo)} / {len(hosts)} hosts")
+          countries = {}
 
-          out = []
-          for proto, base, host, port, vdict, cc in configs.values():
-              if cc is None:
-                  cc = geo.get(host, "XX")
-              if proto == "vmess":
-                  vdict["ps"] = cc
-                  uri = "vmess://" + base64.b64encode(
-                      json.dumps(vdict, separators=(",", ":")).encode()
+          if country_rows and unknown_hosts:
+              with ThreadPoolExecutor(max_workers=100) as executor:
+                  for host, country in executor.map(
+                      find_country,
+                      unknown_hosts,
+                  ):
+                      if country:
+                          countries[host] = country
+
+          print(
+              f"Country found for {len(countries)} / "
+              f"{len(unknown_hosts)} unknown hosts"
+          )
+
+          output = []
+
+          for (
+              protocol,
+              base,
+              host,
+              port,
+              vmess_data,
+              country,
+          ) in configs.values():
+
+              if country is None:
+                  country = countries.get(host, "XX")
+
+              if protocol == "vmess":
+                  vmess_data = dict(vmess_data)
+                  vmess_data["ps"] = country
+
+                  encoded = base64.b64encode(
+                      json.dumps(
+                          vmess_data,
+                          separators=(",", ":"),
+                      ).encode()
                   ).decode()
-              else:
-                  uri = f"{base}#{cc}"
-              out.append((cc, uri))
 
-          out.sort(key=lambda x: (x[0], x[1]))
-          with open("all.txt", "w") as f:
-              for cc, uri in out:
-                  f.write(f"{cc}\t{uri}\n")
-          print("Total before testing:", len(out))
+                  uri = "vmess://" + encoded
+              else:
+                  uri = f"{base}#{country}"
+
+              output.append((country, uri))
+
+          output.sort(key=lambda item: (item[0], item[1]))
+
+          with open("all.txt", "w", encoding="utf-8") as file:
+              for country, uri in output:
+                  file.write(f"{country}\t{uri}\n")
+
+          print("Total configs ready for testing:", len(output))
           PY
 
-      - name: Test configs and keep working ones
+      - name: Download Xray
         run: |
-          curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          curl -fsSL \
+            --retry 3 \
+            --retry-delay 2 \
+            -o xray.zip \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+
           unzip -qo xray.zip -d xray_bin
           chmod +x xray_bin/xray
+          ./xray_bin/xray version
+
+      - name: Test configs quickly
+        run: |
           python3 - <<'PY'
-          import base64, json, os, queue, random, socket, subprocess, time, urllib.parse
+          import base64
+          import copy
+          import json
+          import os
+          import queue
+          import random
+          import socket
+          import subprocess
+          import time
+          import urllib.parse
           from concurrent.futures import ThreadPoolExecutor
 
           XRAY = os.path.abspath("./xray_bin/xray")
+
+          # Speed settings
+          MAX_PREFILTER = 3000
+          MAX_FULL_TEST = 1000
+
+          TCP_WORKERS = 250
+          TCP_TIMEOUT = 1.2
+
           BATCH_SIZE = 50
-          PARALLEL_BATCHES = 3
-          MAX_TEST = 6000  # Safety cap so the job finishes well within 30 minutes
-          TCP_TIMEOUT = 2.5
-          CURL_TIMEOUT = 6
+          PARALLEL_BATCHES = 4
+
+          CURL_TIMEOUT = 4
+          START_TIMEOUT = 5
 
           os.makedirs("cfg", exist_ok=True)
 
-          def decode_b64(s):
-              s = "".join(s.strip().split()).replace("-", "+").replace("_", "/")
-              s += "=" * (-len(s) % 4)
-              return base64.b64decode(s).decode("utf-8", "ignore")
+          def decode_base64(value):
+              value = "".join(value.strip().split())
+              value = value.replace("-", "+").replace("_", "/")
+              value += "=" * (-len(value) % 4)
+              return base64.b64decode(value).decode(
+                  "utf-8",
+                  "ignore",
+              )
 
-          def build_tls_stream(net, host="", sni="", path="", header_type="",
-                               service_name="", alpn="", fp="", insecure=False, mode=""):
-              net = (net or "tcp").lower()
-              if net == "splithttp":
-                  net = "xhttp"
-              if net not in {"tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp"}:
+          def is_true(value):
+              return str(value).strip().lower() in (
+                  "1",
+                  "true",
+                  "yes",
+              )
+
+          def build_tls_stream(
+              network,
+              host="",
+              sni="",
+              path="",
+              header_type="",
+              service_name="",
+              alpn="",
+              fingerprint="",
+              insecure=False,
+              mode="",
+          ):
+              network = (network or "tcp").lower()
+
+              if network == "splithttp":
+                  network = "xhttp"
+
+              supported = {
+                  "tcp",
+                  "raw",
+                  "ws",
+                  "grpc",
+                  "httpupgrade",
+                  "xhttp",
+              }
+
+              if network not in supported:
                   return None
 
-              tls = {"allowInsecure": insecure}
+              tls_settings = {
+                  "allowInsecure": insecure,
+              }
+
               if sni:
-                  tls["serverName"] = sni
+                  tls_settings["serverName"] = sni
+
               if alpn:
-                  tls["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
-              if fp:
-                  tls["fingerprint"] = fp
+                  tls_settings["alpn"] = [
+                      value.strip()
+                      for value in alpn.split(",")
+                      if value.strip()
+                  ]
 
-              ss = {"network": net, "security": "tls", "tlsSettings": tls}
+              if fingerprint:
+                  tls_settings["fingerprint"] = fingerprint
 
-              if net in ("tcp", "raw") and header_type == "http":
-                  hdr = {"type": "http", "request": {"path": [path or "/"]}}
+              stream = {
+                  "network": network,
+                  "security": "tls",
+                  "tlsSettings": tls_settings,
+              }
+
+              if network in ("tcp", "raw"):
+                  if header_type == "http":
+                      request = {
+                          "path": [path or "/"],
+                      }
+
+                      if host:
+                          request["headers"] = {
+                              "Host": [
+                                  item.strip()
+                                  for item in host.split(",")
+                                  if item.strip()
+                              ]
+                          }
+
+                      stream["tcpSettings"] = {
+                          "header": {
+                              "type": "http",
+                              "request": request,
+                          }
+                      }
+
+              elif network == "ws":
+                  settings = {
+                      "path": path or "/",
+                  }
+
                   if host:
-                      hdr["request"]["headers"] = {"Host": [h.strip() for h in host.split(",") if h.strip()]}
-                  ss["tcpSettings"] = {"header": hdr}
-              elif net == "ws":
-                  ws = {"path": path or "/"}
-                  if host:
-                      ws["headers"] = {"Host": host}
-                  ss["wsSettings"] = ws
-              elif net == "grpc":
-                  grpc = {"serviceName": service_name or path.lstrip("/") or ""}
+                      settings["headers"] = {
+                          "Host": host,
+                      }
+
+                  stream["wsSettings"] = settings
+
+              elif network == "grpc":
+                  settings = {
+                      "serviceName": (
+                          service_name
+                          or path.lstrip("/")
+                          or ""
+                      )
+                  }
+
                   if mode in ("multi", "gun"):
-                      grpc["multiMode"] = (mode == "multi")
-                  ss["grpcSettings"] = grpc
-              elif net == "httpupgrade":
-                  hu = {"path": path or "/"}
-                  if host:
-                      hu["host"] = host
-                  ss["httpupgradeSettings"] = hu
-              elif net == "xhttp":
-                  xh = {"path": path or "/"}
-                  if host:
-                      xh["host"] = host
-                  if mode:
-                      xh["mode"] = mode
-                  ss["xhttpSettings"] = xh
+                      settings["multiMode"] = mode == "multi"
 
-              return ss
+                  stream["grpcSettings"] = settings
+
+              elif network == "httpupgrade":
+                  settings = {
+                      "path": path or "/",
+                  }
+
+                  if host:
+                      settings["host"] = host
+
+                  stream["httpupgradeSettings"] = settings
+
+              elif network == "xhttp":
+                  settings = {
+                      "path": path or "/",
+                  }
+
+                  if host:
+                      settings["host"] = host
+
+                  if mode:
+                      settings["mode"] = mode
+
+                  stream["xhttpSettings"] = settings
+
+              return stream
 
           def build_outbound(uri):
-              """Return (host, port, outbound_dict_without_tag) or None."""
               base = uri.split("#", 1)[0].strip()
-              low = base.lower()
+              lower = base.lower()
 
-              try:
-                  if low.startswith("vless://"):
-                      u = urllib.parse.urlsplit(base)
-                      q = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
-                      if q.get("security", "").strip().lower() != "tls":
-                          return None
-                      uuid = urllib.parse.unquote(u.netloc.rpartition("@")[0])
-                      addr, port = u.hostname, (u.port or 443)
-                      if not addr or not uuid or not (1 <= port <= 65535):
-                          return None
-                      user = {"id": uuid, "encryption": q.get("encryption") or "none"}
-                      if q.get("flow"):
-                          user["flow"] = q["flow"]
-                      stream = build_tls_stream(
-                          net=q.get("type", "tcp"),
-                          host=q.get("host", ""),
-                          sni=q.get("sni") or q.get("peer", ""),
-                          path=q.get("path", ""),
-                          header_type=q.get("headerType", ""),
-                          service_name=q.get("serviceName", ""),
-                          alpn=q.get("alpn", ""),
-                          fp=q.get("fp", ""),
-                          insecure=q.get("allowInsecure", q.get("insecure", "0")).lower() in ("1", "true"),
-                          mode=q.get("mode", ""),
+              # VLESS + TLS
+              if lower.startswith("vless://"):
+                  try:
+                      parsed = urllib.parse.urlsplit(base)
+
+                      query = dict(
+                          urllib.parse.parse_qsl(
+                              parsed.query,
+                              keep_blank_values=True,
+                          )
                       )
+
+                      if query.get("security", "").lower() != "tls":
+                          return None
+
+                      user_id = urllib.parse.unquote(
+                          parsed.netloc.rpartition("@")[0]
+                      )
+
+                      address = parsed.hostname
+                      port = parsed.port or 443
+
+                      if not address or not user_id or port != 443:
+                          return None
+
+                      user = {
+                          "id": user_id,
+                          "encryption": (
+                              query.get("encryption") or "none"
+                          ),
+                      }
+
+                      if query.get("flow"):
+                          user["flow"] = query["flow"]
+
+                      stream = build_tls_stream(
+                          network=query.get("type", "tcp"),
+                          host=query.get("host", ""),
+                          sni=(
+                              query.get("sni")
+                              or query.get("peer", "")
+                          ),
+                          path=query.get("path", ""),
+                          header_type=query.get(
+                              "headerType",
+                              "",
+                          ),
+                          service_name=query.get(
+                              "serviceName",
+                              "",
+                          ),
+                          alpn=query.get("alpn", ""),
+                          fingerprint=query.get("fp", ""),
+                          insecure=is_true(
+                              query.get(
+                                  "allowInsecure",
+                                  query.get("insecure", "0"),
+                              )
+                          ),
+                          mode=query.get("mode", ""),
+                      )
+
                       if not stream:
                           return None
-                      return addr, port, {
+
+                      outbound = {
                           "protocol": "vless",
-                          "settings": {"vnext": [{"address": addr, "port": port, "users": [user]}]},
+                          "settings": {
+                              "vnext": [
+                                  {
+                                      "address": address,
+                                      "port": port,
+                                      "users": [user],
+                                  }
+                              ]
+                          },
                           "streamSettings": stream,
                       }
 
-                  if low.startswith("vmess://"):
-                      d = json.loads(decode_b64(base[8:]))
-                      if not isinstance(d, dict) or str(d.get("tls") or "").strip().lower() != "tls":
-                          return None
-                      addr = str(d.get("add") or "").strip()
-                      port = int(str(d.get("port") or 443).strip())
-                      uuid = str(d.get("id") or "").strip()
-                      if not addr or not uuid or not (1 <= port <= 65535):
-                          return None
-                      host = str(d.get("host") or "")
-                      net = str(d.get("net") or "tcp").lower()
-                      stream = build_tls_stream(
-                          net=net,
-                          host=host,
-                          sni=str(d.get("sni") or host),
-                          path=str(d.get("path") or ""),
-                          header_type=str(d.get("type") or ""),
-                          service_name=str(d.get("path") or "") if net == "grpc" else "",
-                          alpn=str(d.get("alpn") or ""),
-                          fp=str(d.get("fp") or ""),
-                          insecure=str(d.get("allowInsecure", d.get("skip-cert-verify", "0"))).lower() in ("1", "true"),
-                          mode=str(d.get("type") or "") if net == "grpc" else "",
+                      return address, port, outbound
+
+                  except Exception:
+                      return None
+
+              # VMess + TLS
+              if lower.startswith("vmess://"):
+                  try:
+                      data = json.loads(
+                          decode_base64(base[8:])
                       )
+
+                      if not isinstance(data, dict):
+                          return None
+
+                      if str(data.get("tls") or "").lower() != "tls":
+                          return None
+
+                      address = str(
+                          data.get("add") or ""
+                      ).strip()
+
+                      port = int(
+                          str(data.get("port") or "443").strip()
+                      )
+
+                      user_id = str(
+                          data.get("id") or ""
+                      ).strip()
+
+                      if not address or not user_id or port != 443:
+                          return None
+
+                      network = str(
+                          data.get("net") or "tcp"
+                      ).lower()
+
+                      host = str(data.get("host") or "")
+                      path = str(data.get("path") or "")
+                      header_type = str(data.get("type") or "")
+
+                      stream = build_tls_stream(
+                          network=network,
+                          host=host,
+                          sni=str(
+                              data.get("sni")
+                              or host
+                          ),
+                          path=path,
+                          header_type=header_type,
+                          service_name=(
+                              path if network == "grpc" else ""
+                          ),
+                          alpn=str(data.get("alpn") or ""),
+                          fingerprint=str(
+                              data.get("fp") or ""
+                          ),
+                          insecure=is_true(
+                              data.get(
+                                  "allowInsecure",
+                                  data.get(
+                                      "skip-cert-verify",
+                                      "0",
+                                  ),
+                              )
+                          ),
+                          mode=(
+                              header_type
+                              if network == "grpc"
+                              else str(data.get("mode") or "")
+                          ),
+                      )
+
                       if not stream:
                           return None
-                      return addr, port, {
+
+                      outbound = {
                           "protocol": "vmess",
-                          "settings": {"vnext": [{"address": addr, "port": port, "users": [{
-                              "id": uuid,
-                              "alterId": int(d.get("aid") or 0),
-                              "security": str(d.get("scy") or "auto"),
-                          }]}]},
+                          "settings": {
+                              "vnext": [
+                                  {
+                                      "address": address,
+                                      "port": port,
+                                      "users": [
+                                          {
+                                              "id": user_id,
+                                              "alterId": int(
+                                                  data.get("aid") or 0
+                                              ),
+                                              "security": str(
+                                                  data.get("scy")
+                                                  or "auto"
+                                              ),
+                                          }
+                                      ],
+                                  }
+                              ]
+                          },
                           "streamSettings": stream,
                       }
-              except Exception:
-                  return None
+
+                      return address, port, outbound
+
+                  except Exception:
+                      return None
+
               return None
 
+          # Parse all generated configs.
           entries = []
-          with open("all.txt") as f:
-              for line in f:
+
+          with open("all.txt", encoding="utf-8") as file:
+              for line in file:
                   line = line.rstrip("\n")
+
                   if "\t" not in line:
                       continue
-                  cc, uri = line.split("\t", 1)
+
+                  country, uri = line.split("\t", 1)
                   built = build_outbound(uri)
-                  if built:
-                      addr, port, ob = built
-                      entries.append((cc, uri, addr, port, ob))
+
+                  if not built:
+                      continue
+
+                  address, port, outbound = built
+
+                  entries.append(
+                      (
+                          country,
+                          uri,
+                          address,
+                          port,
+                          outbound,
+                      )
+                  )
+
           print("Parsed valid configs:", len(entries))
 
-          # Fast TCP pre-filter on unique (host, port) endpoints
-          unique_eps = list({(e[2], e[3]) for e in entries})
-          def tcp_ok(ep):
+          # Ensure the TCP filter never processes a huge list.
+          if len(entries) > MAX_PREFILTER:
+              rng = random.Random("tcp-prefilter")
+              rng.shuffle(entries)
+              entries = entries[:MAX_PREFILTER]
+
+          print("Configs for TCP pre-filter:", len(entries))
+
+          # Check each unique server endpoint once.
+          endpoints = list(
+              {
+                  (entry[2], entry[3])
+                  for entry in entries
+              }
+          )
+
+          def tcp_check(endpoint):
               try:
-                  with socket.create_connection(ep, timeout=TCP_TIMEOUT):
-                      return ep
+                  with socket.create_connection(
+                      endpoint,
+                      timeout=TCP_TIMEOUT,
+                  ):
+                      return endpoint
               except OSError:
                   return None
 
-          alive_eps = set()
-          with ThreadPoolExecutor(max_workers=150) as ex:
-              for res in ex.map(tcp_ok, unique_eps):
-                  if res is not None:
-                      alive_eps.add(res)
+          alive_endpoints = set()
 
-          candidates = [(e[0], e[1], e[4]) for e in entries if (e[2], e[3]) in alive_eps]
-          print(f"TCP alive: {len(candidates)} / {len(entries)} ({len(alive_eps)} / {len(unique_eps)} endpoints)")
+          with ThreadPoolExecutor(
+              max_workers=TCP_WORKERS
+          ) as executor:
+              for result in executor.map(
+                  tcp_check,
+                  endpoints,
+              ):
+                  if result:
+                      alive_endpoints.add(result)
 
-          if len(candidates) > MAX_TEST:
-              random.shuffle(candidates)
-              candidates = candidates[:MAX_TEST]
-              print(f"Capped to {MAX_TEST} configs for testing")
+          candidates = [
+              (
+                  country,
+                  uri,
+                  outbound,
+              )
+              for country, uri, address, port, outbound in entries
+              if (address, port) in alive_endpoints
+          ]
 
-          def make_config(items, base_port):
-              inbounds, outbounds, rules = [], [], []
-              for i, (_, _, ob) in enumerate(items):
-                  in_tag = f"in-{i}"
-                  out_tag = f"out-{i}"
-                  inbounds.append({
-                      "tag": in_tag,
-                      "listen": "127.0.0.1",
-                      "port": base_port + i,
-                      "protocol": "socks",
-                      "settings": {"udp": False},
-                  })
-                  ob_copy = dict(ob)
-                  ob_copy["tag"] = out_tag
-                  outbounds.append(ob_copy)
-                  rules.append({
-                      "type": "field",
-                      "inboundTag": [in_tag],
-                      "outboundTag": out_tag,
-                  })
+          print(
+              f"TCP reachable: {len(candidates)} / {len(entries)} "
+              f"configs"
+          )
+          print(
+              f"Reachable endpoints: {len(alive_endpoints)} / "
+              f"{len(endpoints)}"
+          )
+
+          # Limit expensive proxy tests.
+          if len(candidates) > MAX_FULL_TEST:
+              rng = random.Random("full-xray-test")
+              rng.shuffle(candidates)
+              candidates = candidates[:MAX_FULL_TEST]
+
+          print("Configs for full Xray test:", len(candidates))
+
+          def create_xray_config(items, base_port):
+              inbounds = []
+              outbounds = []
+              rules = []
+
+              for index, (_, _, outbound) in enumerate(items):
+                  inbound_tag = f"in-{index}"
+                  outbound_tag = f"out-{index}"
+
+                  inbounds.append(
+                      {
+                          "tag": inbound_tag,
+                          "listen": "127.0.0.1",
+                          "port": base_port + index,
+                          "protocol": "socks",
+                          "settings": {
+                              "udp": False,
+                          },
+                      }
+                  )
+
+                  outbound_copy = copy.deepcopy(outbound)
+                  outbound_copy["tag"] = outbound_tag
+                  outbounds.append(outbound_copy)
+
+                  rules.append(
+                      {
+                          "type": "field",
+                          "inboundTag": [inbound_tag],
+                          "outboundTag": outbound_tag,
+                      }
+                  )
+
               return {
-                  "log": {"loglevel": "none"},
+                  "log": {
+                      "loglevel": "none",
+                  },
                   "inbounds": inbounds,
                   "outbounds": outbounds,
-                  "routing": {"rules": rules},
+                  "routing": {
+                      "domainStrategy": "AsIs",
+                      "rules": rules,
+                  },
               }
 
-          def curl_check(port):
+          def proxy_test(port):
               try:
-                  r = subprocess.run(
-                      ["curl", "-s", "-o", "/dev/null", "-m", str(CURL_TIMEOUT), "-w", "%{http_code}",
-                       "--socks5-hostname", f"127.0.0.1:{port}",
-                       "https://www.gstatic.com/generate_204"],
-                      capture_output=True, text=True, timeout=CURL_TIMEOUT + 4)
-                  return r.stdout.strip() == "204"
+                  result = subprocess.run(
+                      [
+                          "curl",
+                          "-sS",
+                          "-o",
+                          "/dev/null",
+                          "-m",
+                          str(CURL_TIMEOUT),
+                          "-w",
+                          "%{http_code}",
+                          "--socks5-hostname",
+                          f"127.0.0.1:{port}",
+                          "https://www.gstatic.com/generate_204",
+                      ],
+                      capture_output=True,
+                      text=True,
+                      timeout=CURL_TIMEOUT + 2,
+                  )
+
+                  return result.stdout.strip() == "204"
+
               except Exception:
                   return False
 
-          def run_batch(items, slot):
+          def run_batch(items, slot, depth=0):
               if not items:
                   return []
-              base_port = 20000 + slot * 200
-              cfg_path = f"cfg/batch-{slot}.json"
-              with open(cfg_path, "w") as f:
-                  json.dump(make_config(items, base_port), f)
 
-              chk = subprocess.run([XRAY, "run", "-test", "-c", cfg_path],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-              if chk.returncode != 0:
+              base_port = 20000 + (slot * 200)
+              config_path = f"cfg/batch-{slot}.json"
+
+              config = create_xray_config(
+                  items,
+                  base_port,
+              )
+
+              with open(
+                  config_path,
+                  "w",
+                  encoding="utf-8",
+              ) as file:
+                  json.dump(config, file)
+
+              # Validate the complete batch.
+              validation = subprocess.run(
+                  [
+                      XRAY,
+                      "run",
+                      "-test",
+                      "-c",
+                      config_path,
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  timeout=15,
+              )
+
+              # Isolate malformed configs by splitting the batch.
+              if validation.returncode != 0:
                   if len(items) == 1:
                       return []
-                  mid = len(items) // 2
-                  return run_batch(items[:mid], slot) + run_batch(items[mid:], slot)
 
-              p = subprocess.Popen([XRAY, "run", "-c", cfg_path],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  middle = len(items) // 2
+
+                  return (
+                      run_batch(
+                          items[:middle],
+                          slot,
+                          depth + 1,
+                      )
+                      +
+                      run_batch(
+                          items[middle:],
+                          slot,
+                          depth + 1,
+                      )
+                  )
+
+              process = subprocess.Popen(
+                  [
+                      XRAY,
+                      "run",
+                      "-c",
+                      config_path,
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+
               passed = []
+
               try:
+                  # Wait for Xray's final SOCKS listener.
                   last_port = base_port + len(items) - 1
-                  up = False
-                  deadline = time.time() + 6
+                  started = False
+                  deadline = time.time() + START_TIMEOUT
+
                   while time.time() < deadline:
-                      if p.poll() is not None:
+                      if process.poll() is not None:
                           break
+
                       try:
-                          socket.create_connection(("127.0.0.1", last_port), 0.3).close()
-                          up = True
-                          break
+                          with socket.create_connection(
+                              ("127.0.0.1", last_port),
+                              timeout=0.25,
+                          ):
+                              started = True
+                              break
                       except OSError:
-                          time.sleep(0.15)
-                  if up:
-                      ports = [base_port + i for i in range(len(items))]
-                      with ThreadPoolExecutor(max_workers=len(ports)) as ex:
-                          results = list(ex.map(curl_check, ports))
-                      passed = [(cc, uri) for (cc, uri, _), ok in zip(items, results) if ok]
+                          time.sleep(0.1)
+
+                  if not started:
+                      return []
+
+                  ports = [
+                      base_port + index
+                      for index in range(len(items))
+                  ]
+
+                  with ThreadPoolExecutor(
+                      max_workers=len(ports)
+                  ) as executor:
+                      results = list(
+                          executor.map(proxy_test, ports)
+                      )
+
+                  passed = [
+                      (country, uri)
+                      for (country, uri, _), working
+                      in zip(items, results)
+                      if working
+                  ]
+
               finally:
-                  p.kill()
-                  p.wait()
+                  if process.poll() is None:
+                      process.kill()
+
+                  try:
+                      process.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      process.terminate()
+
               return passed
 
-          slots = queue.Queue()
-          for s in range(PARALLEL_BATCHES):
-              slots.put(s)
+          # Assign a unique port range to each concurrent batch.
+          available_slots = queue.Queue()
 
-          def worker(batch):
-              slot = slots.get()
+          for slot in range(PARALLEL_BATCHES):
+              available_slots.put(slot)
+
+          def batch_worker(batch):
+              slot = available_slots.get()
+
               try:
                   return run_batch(batch, slot)
               finally:
-                  slots.put(slot)
+                  available_slots.put(slot)
 
-          batches = [candidates[i:i + BATCH_SIZE] for i in range(0, len(candidates), BATCH_SIZE)]
-          good = []
-          with ThreadPoolExecutor(max_workers=PARALLEL_BATCHES) as ex:
-              for res in ex.map(worker, batches):
-                  good.extend(res)
+          batches = [
+              candidates[index:index + BATCH_SIZE]
+              for index in range(
+                  0,
+                  len(candidates),
+                  BATCH_SIZE,
+              )
+          ]
 
-          good.sort(key=lambda x: (x[0], x[1]))
-          print(f"Working: {len(good)} / {len(candidates)}")
-          if good:
-              plain = "\n".join(uri for _, uri in good) + "\n"
-              open("v2ray-working-plain.txt", "w").write(plain)
-              open("v2ray-working-base64.txt", "w").write(base64.b64encode(plain.encode()).decode())
+          working = []
+
+          with ThreadPoolExecutor(
+              max_workers=PARALLEL_BATCHES
+          ) as executor:
+              for result in executor.map(
+                  batch_worker,
+                  batches,
+              ):
+                  working.extend(result)
+                  print(
+                      f"Progress: {len(working)} working configs found"
+                  )
+
+          # Remove any accidental duplicate output.
+          unique_working = {
+              uri: country
+              for country, uri in working
+          }
+
+          working = [
+              (country, uri)
+              for uri, country in unique_working.items()
+          ]
+
+          working.sort(
+              key=lambda item: (item[0], item[1])
+          )
+
+          print(
+              f"Working: {len(working)} / {len(candidates)}"
+          )
+
+          if working:
+              plain = "\n".join(
+                  uri for _, uri in working
+              ) + "\n"
+
+              with open(
+                  "v2ray-working-plain.txt",
+                  "w",
+                  encoding="utf-8",
+              ) as file:
+                  file.write(plain)
+
+              encoded = base64.b64encode(
+                  plain.encode()
+              ).decode()
+
+              with open(
+                  "v2ray-working-base64.txt",
+                  "w",
+                  encoding="utf-8",
+              ) as file:
+                  file.write(encoded)
+
           else:
-              print("No working configs found, keeping the previous list")
+              print(
+                  "No working configs found; "
+                  "keeping the previous files"
+              )
           PY
 
       - name: Commit if changed
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add v2ray-working-plain.txt v2ray-working-base64.txt || true
+
+          git add \
+            v2ray-working-plain.txt \
+            v2ray-working-base64.txt \
+            2>/dev/null || true
+
           if ! git diff --cached --quiet; then
-            git commit -m "Working list $(date -u +%F-%H%M)"
-            git pull --rebase -X theirs origin main || true
-            git push
+            git commit -m "Update working V2Ray TLS list $(date -u +%F-%H%M)"
+            git pull --rebase -X theirs origin main
+            git push origin HEAD:main
+          else
+            echo "No changes to commit"
           fi
