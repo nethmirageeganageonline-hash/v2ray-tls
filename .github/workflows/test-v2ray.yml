@@ -198,11 +198,12 @@ jobs:
                   j["tls"] = "tls"
                   j["sni"] = FORCE_SNI
                   j["insecure"] = "1"
+                  j["allowInsecure"] = "1"
                   return "vmess://" + base64.b64encode(json.dumps(j, separators=(",", ":")).encode()).decode()
               u = urllib.parse.urlsplit(line)
               q = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
               q = [(k, v) for k, v in q if k not in ("sni", "peer", "allowInsecure", "insecure")]
-              q += [("sni", FORCE_SNI), ("allowInsecure", "1")]
+              q += [("sni", FORCE_SNI), ("allowInsecure", "1"), ("insecure", "1")]
               new_q = urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
               return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, new_q, "")) + "#" + cc
 
